@@ -11,6 +11,8 @@
     When a matching disk is found, the first mounted partition is assigned
     drive letter E: if it is not already mounted as E:.
 
+    This is the version deployed to Datto RMM, both as a stand alone component and the .ps1 file used in the Tash Schedu
+
 .NOTES
     Script Name : Invoke-EnforceDriveLetter.ps1
     Version     : v1.0.0.001
@@ -42,9 +44,9 @@ function Invoke-EnforceDriveLetter {
     #==========================================================================
 
     $KnownSerials = @(
-        'SERIALNUMBER1',
-        'SERIALNUMBER2',
-        'SERIALNUMBER3'
+        '20051740121DA472FB04'
+	    'V356805L0JNB98S',
+        'K907805L0JNB98S'
     ) | ForEach-Object {
         $_.Trim().ToUpper()
     }

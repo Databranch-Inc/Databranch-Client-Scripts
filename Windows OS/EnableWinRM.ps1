@@ -172,6 +172,9 @@ function Enable-RemoteWinRM {
     $ConfirmPreference = 'None'
     $ProgressPreference = 'SilentlyContinue'
 
+    # Prevent confirmation prompts from cmdlets that support -Confirm.
+    $PSDefaultParameterValues['*:Confirm'] = $false
+
     $ScriptName     = 'Enable-RemoteWinRM'
     $ScriptVersion  = '1.0.0.002'
     $LogRoot        = 'C:\Databranch\ScriptLogs'
@@ -272,8 +275,8 @@ function Enable-RemoteWinRM {
             }
 
             'ERROR' {
-                Write-Error -Message $LogLine -ErrorAction Continue
-            }
+                Write-Host $LogLine -ForegroundColor Red
+            }       
 
             default {
                 Write-Output $LogLine
@@ -377,10 +380,8 @@ function Enable-RemoteWinRM {
             [Security.Principal.WindowsBuiltInRole]::Administrator
         )
     }
-1
  
 function Get-WinRMListenerState {
-
     [CmdletBinding()]
     param ()
 
@@ -389,78 +390,45 @@ function Get-WinRMListenerState {
         HttpsListenerPresent = $false
     }
 
-    $WinRM = Get-Service `
-        -Name WinRM `
+    $WinRMService = Get-Service `
+        -Name 'WinRM' `
         -ErrorAction SilentlyContinue
 
+    # Do not access the WSMan provider while WinRM is stopped.
+    # Doing so may generate an interactive Start WinRM Service prompt.
     if (
-        $null -eq $WinRM -or
-        $WinRM.Status -ne 'Running'
+        $null -eq $WinRMService -or
+        $WinRMService.Status -ne 'Running'
     ) {
         return [PSCustomObject]$ListenerState
     }
 
     try {
-
-        $Listeners = Get-ChildItem `
-            -Path WSMan:\localhost\Listener `
-            -ErrorAction Stop
+        $Listeners = @(
+            Get-ChildItem `
+                -Path 'WSMan:\localhost\Listener' `
+                -ErrorAction Stop
+        )
 
         foreach ($Listener in $Listeners) {
+            $Keys = $Listener.Keys -join ';'
 
-            $Keys = ($Listener.Keys -join ';')
-
-            if ($Keys -match 'Transport=HTTP') {
+            if ($Keys -match '(?i)(^|;)Transport=HTTP(;|$)') {
                 $ListenerState.HttpListenerPresent = $true
             }
 
-            if ($Keys -match 'Transport=HTTPS') {
+            if ($Keys -match '(?i)(^|;)Transport=HTTPS(;|$)') {
                 $ListenerState.HttpsListenerPresent = $true
             }
         }
     }
     catch {
+        # Direct listener enumeration is supplemented by Test-WSMan
+        # in Get-WinRMState.
     }
 
     return [PSCustomObject]$ListenerState
 }
-
-<#function Get-WinRMListenerState {
-
-    [CmdletBinding()]
-    param ()
-
-    $ListenerState = [ordered]@{
-        HttpListenerPresent  = $false
-        HttpsListenerPresent = $false
-    }
-
-    try {
-
-        $Listeners = Get-ChildItem `
-            -Path WSMan:\localhost\Listener `
-            -ErrorAction Stop
-
-        foreach ($Listener in $Listeners) {
-
-            $Keys = ($Listener.Keys -join ';')
-
-            if ($Keys -match 'Transport=HTTP') {
-                $ListenerState.HttpListenerPresent = $true
-            }
-
-            if ($Keys -match 'Transport=HTTPS') {
-                $ListenerState.HttpsListenerPresent = $true
-            }
-        }
-    }
-    catch {
-    }
-    
-    return [PSCustomObject]$ListenerState
-
-    }
-#>
     function Get-WinRMFirewallState {
         [CmdletBinding()]
         param ()
@@ -518,152 +486,108 @@ function Get-WinRMListenerState {
         return [PSCustomObject]$FirewallState
     }
 
-    function Get-WinRMState {
-        [CmdletBinding()]
-        param ()
+function Get-WinRMState {
+    [CmdletBinding()]
+    param ()
 
-        $State = [ordered]@{
-            ServiceExists          = $false
-            ServiceRunning         = $false
-            ServiceStartMode       = $null
-            HttpListenerPresent    = $false
-            HttpsListenerPresent   = $false
-            FirewallRulesFound     = 0
-            FirewallRulesEnabled   = 0
-            PublicFirewallOpen     = $false
-            PowerShellEndpoint     = $false
-            LocalWSManResponding   = $false
-        }
+    $State = [ordered]@{
+        ServiceExists        = $false
+        ServiceRunning       = $false
+        ServiceStartMode     = $null
+        HttpListenerPresent  = $false
+        HttpsListenerPresent = $false
+        FirewallRulesFound   = 0
+        FirewallRulesEnabled = 0
+        PublicFirewallOpen   = $false
+        PowerShellEndpoint   = $false
+        LocalWSManResponding = $false
+    }
 
-        $Service = Get-Service `
-            -Name 'WinRM' `
+    $Service = Get-Service `
+        -Name 'WinRM' `
+        -ErrorAction SilentlyContinue
+
+    if ($null -ne $Service) {
+        $State.ServiceExists  = $true
+        $State.ServiceRunning = ($Service.Status -eq 'Running')
+
+        $ServiceData = Get-CimInstance `
+            -ClassName Win32_Service `
+            -Filter "Name='WinRM'" `
             -ErrorAction SilentlyContinue
 
-        if ($null -ne $Service) {
-            $State.ServiceExists = $true
-            $State.ServiceRunning = ($Service.Status -eq 'Running')
-
-            $ServiceData = Get-CimInstance `
-                -ClassName Win32_Service `
-                -Filter "Name='WinRM'" `
-                -ErrorAction SilentlyContinue
-
-            if ($null -ne $ServiceData) {
-                $State.ServiceStartMode = $ServiceData.StartMode
-            }
+        if ($null -ne $ServiceData) {
+            $State.ServiceStartMode = $ServiceData.StartMode
         }
+    }
 
-        if ($State.ServiceRunning)
-        {
-            $ListenerState = Get-WinRMListenerState
+    # Firewall state can be queried even when WinRM is stopped.
+    $FirewallState = Get-WinRMFirewallState
 
-            $State.HttpListenerPresent = (
-                $ListenerState.HttpListenerPresent
-            )
+    $State.FirewallRulesFound = $FirewallState.RulesFound
+    $State.FirewallRulesEnabled = $FirewallState.EnabledRules
+    $State.PublicFirewallOpen = (
+        $FirewallState.PublicRulesOpen -gt 0
+    )
 
-            $State.HttpsListenerPresent = (
-                $ListenerState.HttpsListenerPresent
-            )
-        }  
-
-        $FirewallState = Get-WinRMFirewallState
-
-        $State.FirewallRulesFound = (
-            $FirewallState.RulesFound
-        )
-
-        $State.FirewallRulesEnabled = (
-            $FirewallState.EnabledRules
-        )
-
-        $State.PublicFirewallOpen = (
-            $FirewallState.PublicRulesOpen -gt 0
-        )
-<#
-        $Endpoint = Get-PSSessionConfiguration `
-            -Name 'Microsoft.PowerShell' `
-            -ErrorAction SilentlyContinue
-
-        $State.PowerShellEndpoint = ($null -ne $Endpoint)
-#>
-        try {
-            Test-WSMan `
-                -ComputerName 'localhost' `
-                -ErrorAction Stop | Out-Null
-
-            $State.LocalWSManResponding = $true
-        }
-        catch {
-            $State.LocalWSManResponding = $false
-        }
-
+    # Do not call WSMan-dependent commands while the service is stopped.
+    # This prevents unattended executions from prompting to start WinRM.
+    if (-not $State.ServiceRunning) {
         return [PSCustomObject]$State
     }
 
-    function Write-WinRMState {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory = $true)]
-            [PSCustomObject]$State,
+    $ListenerState = Get-WinRMListenerState
 
-            [Parameter(Mandatory = $true)]
-            [string]$Label
-        )
+    $State.HttpListenerPresent = (
+        $ListenerState.HttpListenerPresent
+    )
 
-        Write-Log -Message $Label
-        Write-Console -Message $Label -Severity 'INFO'
+    $State.HttpsListenerPresent = (
+        $ListenerState.HttpsListenerPresent
+    )
 
-        Write-VerboseLog -Message (
-            'WinRM service exists        : {0}' -f
-            $State.ServiceExists
-        )
+    try {
+        Test-WSMan `
+            -ComputerName 'localhost' `
+            -ErrorAction Stop |
+            Out-Null
 
-        Write-VerboseLog -Message (
-            'WinRM service running       : {0}' -f
-            $State.ServiceRunning
-        )
+        $State.LocalWSManResponding = $true
 
-        Write-VerboseLog -Message (
-            'WinRM service start mode    : {0}' -f
-            $State.ServiceStartMode
-        )
-
-        Write-VerboseLog -Message (
-            'HTTP listener present       : {0}' -f
-            $State.HttpListenerPresent
-        )
-
-        Write-VerboseLog -Message (
-            'HTTPS listener present      : {0}' -f
-            $State.HttpsListenerPresent
-        )
-
-        Write-VerboseLog -Message (
-            'WinRM firewall rules found  : {0}' -f
-            $State.FirewallRulesFound
-        )
-
-        Write-VerboseLog -Message (
-            'WinRM firewall rules enabled: {0}' -f
-            $State.FirewallRulesEnabled
-        )
-
-        Write-VerboseLog -Message (
-            'Public WinRM rule open      : {0}' -f
-            $State.PublicFirewallOpen
-        )
-
-        Write-VerboseLog -Message (
-            'PowerShell endpoint present : {0}' -f
-            $State.PowerShellEndpoint
-        )
-
-        Write-VerboseLog -Message (
-            'Local Test-WSMan succeeded  : {0}' -f
-            $State.LocalWSManResponding
-        )
+        # Test-WSMan proves a functional local WSMan listener is available,
+        # even when WSMan provider enumeration returns an incomplete result.
+        if (-not $State.HttpListenerPresent) {
+            $State.HttpListenerPresent = $true
+        }
+    }
+    catch {
+        $State.LocalWSManResponding = $false
     }
 
+    # Get-PSSessionConfiguration can prompt to start WinRM if called while
+    # WinRM is stopped. Query it only after Test-WSMan has succeeded.
+    if ($State.LocalWSManResponding) {
+        try {
+            $Endpoint = Get-PSSessionConfiguration `
+                -Name 'Microsoft.PowerShell' `
+                -ErrorAction Stop
+
+            $State.PowerShellEndpoint = ($null -ne $Endpoint)
+        }
+        catch {
+            $State.PowerShellEndpoint = $false
+
+            Write-VerboseLog `
+                -Message (
+                    'Unable to query the Microsoft.PowerShell endpoint: {0}' -f
+                    $_.Exception.Message
+                ) `
+                -Severity 'WARN'
+        }
+    }
+
+    return [PSCustomObject]$State
+}
     function Write-ValidationResult {
         [CmdletBinding()]
         param (
@@ -983,10 +907,12 @@ Enable-PSRemoting @EnableRemotingParams
             $ChangesCompleted++
 
             if ($ResetEndpoint) {
-                Register-PSSessionConfiguration `
-                    -Name 'Microsoft.PowerShell' `
-                    -Force `
-                    -ErrorAction Stop | Out-Null
+               Register-PSSessionConfiguration `
+                -Name 'Microsoft.PowerShell' `
+                -Force `
+                -Confirm:$false `
+                -ErrorAction Stop |
+                Out-Null
 
                 Write-VerboseLog -Message (
                     '[WROTE] Re-registered the Microsoft.PowerShell ' +
@@ -1167,12 +1093,12 @@ Enable-PSRemoting @EnableRemotingParams
         )
 
         Write-Log -Message (
-            'HTTP listener        : {0}' -f
-            $(if ($AfterState.HttpListenerPresent) {
-                'Present'
+           'HTTP listener        : {0}' -f
+            $(if ($ListenerValidated) {
+            'Available'
             }
             else {
-                'Not Present'
+            'Not Available'
             })
         )
 
